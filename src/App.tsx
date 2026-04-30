@@ -9,7 +9,8 @@ import { Textarea } from './components/ui/textarea'
 type RuleKey = 'nonBasicLands' | 'colorless' | 'colouredCards'
 type CurveTypeKey = 'Creature' | 'Instant' | 'Sorcery' | 'Artifact' | 'Enchantment' | 'Planeswalker' | 'Other'
 
-type CardData = { name: string; cmc: number; colors: string[]; color_identity: string[]; type_line: string; rarity: string; mana_cost: string }
+type CardData = { name: string; cmc: number; colors: string[]; color_identity: string[]; type_line: string; rarity: string; mana_cost: string; set: string; collector_number: string; card_faces?: Array<{ mana_cost: string }> }
+type ParsedLine = { qty: number; name: string; set: string; collectorNumber: string }
 
 const defaults: Record<RuleKey, number> = { nonBasicLands: 10, colorless: 10, colouredCards: 80 }
 const colorRuleTokens: Partial<Record<RuleKey, string>> = {}
@@ -125,6 +126,12 @@ function getCardTypeBucket(typeLine: string): CurveTypeKey {
   return 'Other'
 }
 
+function parseCardLine(line: string): ParsedLine | null {
+  const match = line.match(/^(\d+)\s+(.*?)\s+\(([^)]+)\)\s+(\S+)/)
+  if (!match) return null
+  return { qty: Number(match[1]), name: match[2], set: match[3].toLowerCase(), collectorNumber: match[4] }
+}
+
 function getModeValue(values: number[]): number {
   if (values.length === 0) return 0
   const frequencies = new Map<number, number>()
@@ -148,14 +155,39 @@ function App() {
   const [rules, setRules] = useState<Record<RuleKey, number>>({ ...defaults, ...Object.fromEntries(Object.keys(defaults).map(k => [k, Number(params.get(k) ?? defaults[k as RuleKey])])) as Record<RuleKey, number> })
   const [enabled, setEnabled] = useState<Record<RuleKey, boolean>>({ nonBasicLands: true, colorless: true, colouredCards: true })
 
-  const parsedNames = useMemo(() => input.split('\n').map(l => l.trim()).filter(Boolean).map(l => l.replace(/^\d+\s+/, '').replace(/\s+\([^)]*\)\s+\d+$/, '')), [input])
+  const parsedLines = useMemo(
+    () => input.split('\n').map(l => l.trim()).filter(Boolean).map(parseCardLine).filter((l): l is ParsedLine => l !== null),
+    [input]
+  )
 
   async function fetchCards() {
     setLoading(true)
-    const identifiers = parsedNames.slice(0, 75).map(name => ({ name }))
-    const res = await fetch('https://api.scryfall.com/cards/collection', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ identifiers }) })
-    const json = await res.json()
-    setCards((json.data ?? []) as CardData[])
+    const seen = new Set<string>()
+    const uniqueIdentifiers: Array<{ set: string; collector_number: string }> = []
+    for (const p of parsedLines) {
+      const key = `${p.set}#${p.collectorNumber}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        uniqueIdentifiers.push({ set: p.set, collector_number: p.collectorNumber })
+      }
+    }
+    const cardMap = new Map<string, CardData>()
+    for (let i = 0; i < uniqueIdentifiers.length; i += 75) {
+      const batch = uniqueIdentifiers.slice(i, i + 75)
+      const res = await fetch('https://api.scryfall.com/cards/collection', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ identifiers: batch }) })
+      const json = await res.json()
+      for (const card of (json.data ?? []) as CardData[]) {
+        cardMap.set(`${card.set}#${card.collector_number}`, card)
+      }
+    }
+    const expandedCards: CardData[] = []
+    for (const p of parsedLines) {
+      const card = cardMap.get(`${p.set}#${p.collectorNumber}`)
+      if (card) {
+        for (let i = 0; i < p.qty; i++) expandedCards.push(card)
+      }
+    }
+    setCards(expandedCards)
     setLoading(false)
     const q = new URLSearchParams(window.location.search)
     Object.entries(rules).forEach(([k, v]) => q.set(k, String(v)))
@@ -167,11 +199,12 @@ function App() {
     const landCount = cards.filter(c => c.type_line.includes('Land')).length
     const nonLandCards = cards.filter(c => !c.type_line.includes('Land'))
     const nonBasicLands = cards.filter(c => c.type_line.includes('Land') && !c.type_line.includes('Basic')).length
-    const colorless = nonLandCards.filter(c => c.colors.length === 0).length
-    const colouredCards = nonLandCards.filter((c) => c.colors.length > 0).length
+    const colorless = nonLandCards.filter(c => (c.colors ?? []).length === 0).length
+    const colouredCards = nonLandCards.filter((c) => (c.colors ?? []).length > 0).length
     const pipCounts = { W: 0, U: 0, B: 0, R: 0, G: 0 }
     for (const c of cards) {
-      for (const pip of c.mana_cost.match(/[WUBRG]/g) ?? []) pipCounts[pip as keyof typeof pipCounts] += 1
+      const cost = c.mana_cost || c.card_faces?.[0]?.mana_cost || ''
+      for (const pip of cost.match(/[WUBRG]/g) ?? []) pipCounts[pip as keyof typeof pipCounts] += 1
     }
     const rarities = cards.reduce((acc, c) => ((acc[c.rarity] = (acc[c.rarity] ?? 0) + 1), acc), {} as Record<string, number>)
     const rarityKeys = Object.keys(rarities).sort((a, b) => {
@@ -188,13 +221,13 @@ function App() {
       count: rarities[rarity],
       expected: spellCount * ((typicalRarityWeights[rarity] ?? 0.01) / rarityWeightTotal),
     }))
-    const mono = cards.filter(c => c.colors.length === 1).length
-    const multi = cards.filter(c => c.colors.length > 1).length
+    const mono = cards.filter(c => (c.colors ?? []).length === 1).length
+    const multi = cards.filter(c => (c.colors ?? []).length > 1).length
     const pipData = Object.entries(pipCounts).map(([pip, count]) => ({ pip, count }))
     const colorIdentityData = identityComboOrder.map((identity) => ({ identity, count: 0 }))
     const bucketIndex = new Map(identityComboOrder.map((identity, idx) => [identity, idx]))
     for (const card of nonLandCards) {
-      const sortedIdentity = normalizeColorIdentity(card.color_identity)
+      const sortedIdentity = normalizeColorIdentity(card.color_identity ?? [])
       const idx = bucketIndex.get(sortedIdentity)
       if (idx !== undefined) colorIdentityData[idx].count += 1
     }
@@ -248,7 +281,7 @@ function App() {
       <div className="grid md:grid-cols-2 gap-6">
         <Card><CardHeader><CardTitle>Mana Curve</CardTitle></CardHeader><CardContent className="h-72"><ResponsiveContainer width="100%" height="100%"><ComposedChart data={stats.curve}><CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="cmc" /><YAxis allowDecimals={false} /><Tooltip /><Legend />{curveTypes.map((type) => <Bar key={type} dataKey={type} stackId="types" fill={curveTypeColors[type]} />)}<Line type="monotone" dataKey="expected" stroke="#0f172a" strokeWidth={2} dot={false} name="Expected Cube Curve" /></ComposedChart></ResponsiveContainer></CardContent></Card>
         <Card>
-          <CardHeader><CardTitle>Pip Distribution</CardTitle></CardHeader>
+          <CardHeader><CardTitle>Pip Distribution <span className="text-sm font-normal text-muted-foreground">(coloured symbols in casting cost)</span></CardTitle></CardHeader>
           <CardContent className="space-y-3">
             <div className="h-72">
               <ResponsiveContainer width="100%" height="100%">
