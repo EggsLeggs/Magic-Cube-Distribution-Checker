@@ -9,7 +9,7 @@ import { Textarea } from './components/ui/textarea'
 type RuleKey = 'nonBasicLands' | 'colorless' | 'colouredCards'
 type CurveTypeKey = 'Creature' | 'Instant' | 'Sorcery' | 'Artifact' | 'Enchantment' | 'Planeswalker' | 'Other'
 
-type CardData = { name: string; cmc: number; colors: string[]; color_identity: string[]; type_line: string; rarity: string; mana_cost: string; set: string; collector_number: string; card_faces?: Array<{ mana_cost: string }> }
+type CardData = { name: string; cmc: number; colors?: string[]; color_identity: string[]; type_line: string; rarity: string; mana_cost: string; set: string; collector_number: string; card_faces?: Array<{ mana_cost: string; colors?: string[] }> }
 type ParsedLine = { qty: number; name: string; set: string; collectorNumber: string }
 
 const defaults: Record<RuleKey, number> = { nonBasicLands: 10, colorless: 10, colouredCards: 80 }
@@ -132,6 +132,16 @@ function parseCardLine(line: string): ParsedLine | null {
   return { qty: Number(match[1]), name: match[2], set: match[3].toLowerCase(), collectorNumber: match[4] }
 }
 
+function getColors(card: CardData): string[] {
+  if (card.colors !== undefined) return card.colors
+  if (card.card_faces) {
+    const all = new Set<string>()
+    for (const face of card.card_faces) for (const c of face.colors ?? []) all.add(c)
+    return [...all]
+  }
+  return []
+}
+
 function getModeValue(values: number[]): number {
   if (values.length === 0) return 0
   const frequencies = new Map<number, number>()
@@ -199,8 +209,8 @@ function App() {
     const landCount = cards.filter(c => c.type_line.includes('Land')).length
     const nonLandCards = cards.filter(c => !c.type_line.includes('Land'))
     const nonBasicLands = cards.filter(c => c.type_line.includes('Land') && !c.type_line.includes('Basic')).length
-    const colorless = nonLandCards.filter(c => (c.colors ?? []).length === 0).length
-    const colouredCards = nonLandCards.filter((c) => (c.colors ?? []).length > 0).length
+    const colorless = nonLandCards.filter(c => getColors(c).length === 0).length
+    const colouredCards = nonLandCards.filter(c => getColors(c).length > 0).length
     const pipCounts = { W: 0, U: 0, B: 0, R: 0, G: 0 }
     for (const c of cards) {
       const cost = c.mana_cost || c.card_faces?.[0]?.mana_cost || ''
@@ -221,8 +231,8 @@ function App() {
       count: rarities[rarity],
       expected: spellCount * ((typicalRarityWeights[rarity] ?? 0.01) / rarityWeightTotal),
     }))
-    const mono = cards.filter(c => (c.colors ?? []).length === 1).length
-    const multi = cards.filter(c => (c.colors ?? []).length > 1).length
+    const mono = cards.filter(c => getColors(c).length === 1).length
+    const multi = cards.filter(c => getColors(c).length > 1).length
     const pipData = Object.entries(pipCounts).map(([pip, count]) => ({ pip, count }))
     const colorIdentityData = identityComboOrder.map((identity) => ({ identity, count: 0 }))
     const bucketIndex = new Map(identityComboOrder.map((identity, idx) => [identity, idx]))
